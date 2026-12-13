@@ -72,7 +72,7 @@ export const MODEL: ModelConstants = {
   min_peers: 4,
 };
 
-export const MODEL_VERSION = 'radar-2';
+export const MODEL_VERSION = 'radar-3';
 
 /** Pre-token rows added below the watchlist floor, by TVL. */
 export const EARLY_ROWS = 160;
@@ -103,12 +103,22 @@ export interface BoardRow {
   model: {
     peer_multiple: number;
     peer_count: number;
+    peer_scope: string;
     growth_pct: number;
     growth_multiplier: number;
     maturity_multiplier: number;
     age_days: number | null;
   };
   farm_steps: string[];
+  launch_readiness: number;
+  rank_lo: number;
+  rank_hi: number;
+  value_lo_usd: number;
+  value_hi_usd: number;
+  farm_capital_usd: number;
+  farm_gas_usd: number;
+  farm_first_month_usd: number;
+  farm_hold_days: number;
 }
 
 export interface RadarRow {
@@ -125,8 +135,19 @@ export interface RadarRow {
   implied_value_usd: number;
   peer_multiple: number;
   peer_count: number;
+  peer_scope: string;
   growth_multiplier: number;
   maturity_multiplier: number;
+  launch_readiness: number;
+  rank_lo: number;
+  rank_hi: number;
+  value_lo_usd: number;
+  value_hi_usd: number;
+  farm_capital_usd: number;
+  farm_gas_usd: number;
+  farm_first_month_usd: number;
+  farm_hold_days: number;
+  watchlist: boolean;
 }
 
 export interface LiveRow {
@@ -145,7 +166,21 @@ export interface PeerMultiple {
   peers: number;
 }
 
+export interface LedgerReason { label: string; count: number }
+export interface Ledger {
+  total: number; token_recorded: number; no_token: number; ranked: number;
+  set_aside: number; watchlist: number; reasons: LedgerReason[];
+}
+export interface Evidence {
+  heldout_n: number; heldout_positives: number; heldout_auc: number;
+  heldout_brier: number; heldout_base_brier: number;
+  walk_forward: { train_to: number; test_year: number; n: number; auc: number; brier: number }[];
+  value_n: number; value_median_abs_log10: number; value_within_2x: number; value_within_3x: number;
+  bootstrap_reps: number;
+}
 export interface RadarData {
+  ledger: Ledger;
+  evidence: Evidence;
   as_of: string;
   source: string;
   floor_usd: number;
@@ -263,6 +298,7 @@ export interface ScoredProtocol {
   age: number | null;
   peerMultiple: number;
   peerCount: number;
+  peerScope: string;
 }
 
 /** The peer multiple, multipliers and implied value one protocol gets. */
@@ -284,14 +320,218 @@ export function scoreProtocol(
   // The slug fraction only breaks exact ties before rounding; the walk-down
   // in buildBoard enforces the strict order the gate requires.
   const implied = Math.max(1, Math.round(raw + slugFraction(p.slug)));
-  return { p, raw, implied, growthPct, growthMult, maturityMult, age, peerMultiple: peer.multiple, peerCount: peer.peers };
+  return { p, raw, implied, growthPct, growthMult, maturityMult, age, peerMultiple: peer.multiple, peerCount: peer.peers, peerScope: peers.byCategory.has(cat) ? cat : 'global median' };
 }
 
 function bySlug(protocols: SnapshotProtocol[]): Map<string, SnapshotProtocol> {
   return new Map(protocols.map((p) => [p.slug, p]));
 }
 
-/** The board: every watchlist slug, plus the strongest early rows below the floor. */
+
+// --- radar-3 analytics: full ledger, launch readiness, evidence, intervals ---
+// Launch readiness is a logistic model of "a token is already recorded"
+// (the only launch label the snapshot carries), fit on log TVL, log age,
+// clamped 7-day growth, chain count and the category's recorded-token rate.
+// It is a readiness proxy for ranking farm effort, never a promise that a
+// token will launch. Held-out and walk-forward scores below are computed
+// from the snapshot itself, deterministic slug-hash splits, no hand tuning.
+
+function slugHash(slug: string): number {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < slug.length; i++) { h ^= slug.charCodeAt(i); h = Math.imul(h, 0x01000193); }
+  return h >>> 0;
+}
+
+interface ReadinessModel { w: number[]; b: number; mu: number[]; sd: number[]; catRate: Map<string, number>; base: number }
+
+function readinessFeatures(p: SnapshotProtocol, asOf: string, catRate: Map<string, number>): number[] {
+  const age = ageDays(asOf, p.listed_at) ?? 180;
+  const growth = Math.min(150, Math.max(-50, finite(p.change_7d, 0)));
+  return [
+    Math.log10(Math.max(p.tvl_usd, 1)),
+    Math.log10(age + 1),
+    growth / 100,
+    Math.log10(p.chains.length + 1),
+    catRate.get(p.category ?? 'Other') ?? 0.5,
+  ];
+}
+
+function trainReadiness(rows: SnapshotProtocol[], asOf: string): ReadinessModel {
+  const byCat = new Map<string, number[]>();
+  for (const p of rows) {
+    const k = p.category ?? 'Other';
+    const list = byCat.get(k) ?? [];
+    list.push(isPreToken(p) ? 0 : 1);
+    byCat.set(k, list);
+  }
+  const catRate = new Map([...byCat.entries()].map(([k, v]) => [k, v.reduce((a, b) => a + b, 0) / v.length]));
+  const X = rows.map((p) => readinessFeatures(p, asOf, catRate));
+  const y = rows.map((p) => (isPreToken(p) ? 0 : 1));
+  const mu = [0, 1, 2, 3, 4].map((i) => X.reduce((a, x) => a + x[i]!, 0) / X.length);
+  const sd = [0, 1, 2, 3, 4].map((i) => Math.sqrt(X.reduce((a, x) => a + (x[i]! - mu[i]!) ** 2, 0) / X.length) || 1);
+  const Z = X.map((x) => x.map((v, i) => (v - mu[i]!) / sd[i]!));
+  const w = [0, 0, 0, 0, 0];
+  let b = 0;
+  for (let iter = 0; iter < 800; iter++) {
+    const gw = [0, 0, 0, 0, 0];
+    let gb = 0;
+    for (let r = 0; r < Z.length; r++) {
+      const z = b + w.reduce((a, wi, i) => a + wi * Z[r]![i]!, 0);
+      const e = 1 / (1 + Math.exp(-z)) - y[r]!;
+      gb += e;
+      for (let i = 0; i < 5; i++) gw[i]! += e * Z[r]![i]!;
+    }
+    b -= 0.5 * (gb / Z.length);
+    for (let i = 0; i < 5; i++) w[i]! -= 0.5 * (gw[i]! / Z.length + 0.01 * w[i]!);
+  }
+  return { w, b, mu, sd, catRate, base: y.reduce((a, v) => a + v, 0) / y.length };
+}
+
+function readinessOf(model: ReadinessModel, p: SnapshotProtocol, asOf: string): number {
+  const x = readinessFeatures(p, asOf, model.catRate);
+  const z = model.b + model.w.reduce((a, wi, i) => a + wi * ((x[i]! - model.mu[i]!) / model.sd[i]!), 0);
+  return 1 / (1 + Math.exp(-z));
+}
+
+function aucBrier(pairs: { s: number; y: number }[]): { auc: number; brier: number } {
+  const pos = pairs.filter((q) => q.y === 1);
+  const neg = pairs.filter((q) => q.y === 0);
+  let wins = 0;
+  for (const a of pos) for (const c of neg) wins += a.s > c.s ? 1 : a.s === c.s ? 0.5 : 0;
+  return {
+    auc: pos.length && neg.length ? wins / (pos.length * neg.length) : 0.5,
+    brier: pairs.reduce((a, q) => a + (q.s - q.y) ** 2, 0) / Math.max(pairs.length, 1),
+  };
+}
+
+export function evidenceOf(snapshot: Snapshot, model: ModelConstants): Evidence {
+  const train = snapshot.protocols.filter((p) => slugHash(p.slug) % 2 === 0);
+  const test = snapshot.protocols.filter((p) => slugHash(p.slug) % 2 === 1);
+  const held = trainReadiness(train, snapshot.as_of);
+  const pairs = test.map((p) => ({ s: readinessOf(held, p, snapshot.as_of), y: isPreToken(p) ? 0 : 1 }));
+  const { auc, brier } = aucBrier(pairs);
+  const baseBrier = pairs.reduce((a, q) => a + (held.base - q.y) ** 2, 0) / pairs.length;
+  const walk: Evidence['walk_forward'] = [];
+  for (const year of [2022, 2023, 2024, 2025]) {
+    const tr = snapshot.protocols.filter((p) => p.listed_at !== null && Number(p.listed_at.slice(0, 4)) < year);
+    const te = snapshot.protocols.filter((p) => p.listed_at !== null && Number(p.listed_at.slice(0, 4)) === year);
+    if (tr.length < 30 || te.length < 10) continue;
+    const m = trainReadiness(tr, snapshot.as_of);
+    const r = aucBrier(te.map((p) => ({ s: readinessOf(m, p, snapshot.as_of), y: isPreToken(p) ? 0 : 1 })));
+    walk.push({ train_to: year - 1, test_year: year, n: te.length, auc: round4(r.auc), brier: round4(r.brier) });
+  }
+  // Value model, held out: fit peer multiples on half the priced live-token
+  // protocols, predict the other half's recorded market caps.
+  const live = snapshot.protocols.filter((p) => !isPreToken(p) && p.tvl_usd > 0 && (p.mcap_usd ?? 0) > 0);
+  const liveTrain = live.filter((p) => slugHash(p.slug) % 2 === 0);
+  const liveTest = live.filter((p) => slugHash(p.slug) % 2 === 1);
+  const peers = peerMultiples({ ...snapshot, protocols: liveTrain }, model);
+  const errs: number[] = [];
+  let within2 = 0;
+  let within3 = 0;
+  for (const p of liveTest) {
+    const s = scoreProtocol(p, snapshot.as_of, model, peers);
+    const ratio = s.implied / p.mcap_usd!;
+    errs.push(Math.abs(Math.log10(ratio)));
+    if (ratio >= 0.5 && ratio <= 2) within2++;
+    if (ratio >= 1 / 3 && ratio <= 3) within3++;
+  }
+  return {
+    heldout_n: test.length,
+    heldout_positives: pairs.filter((q) => q.y === 1).length,
+    heldout_auc: round4(auc),
+    heldout_brier: round4(brier),
+    heldout_base_brier: round4(baseBrier),
+    walk_forward: walk,
+    value_n: liveTest.length,
+    value_median_abs_log10: round4(median(errs)),
+    value_within_2x: round4(within2 / Math.max(liveTest.length, 1)),
+    value_within_3x: round4(within3 / Math.max(liveTest.length, 1)),
+    bootstrap_reps: BOOTSTRAP_REPS,
+  };
+}
+
+export const BOOTSTRAP_REPS = 240;
+
+/** Deterministic PRNG (mulberry32) so bootstrap intervals reproduce byte for byte. */
+function rng(seed: number): () => number {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(a ^ (a >>> 15), a | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+/**
+ * Bootstrap rank/value intervals: resample the priced live-token peers with
+ * replacement, refit the peer multiples, re-score and re-rank the board.
+ * The 5th-95th percentile band shows how much of a rank is peer noise.
+ */
+function bootstrapIntervals(
+  snapshot: Snapshot,
+  model: ModelConstants,
+  boardProtocols: SnapshotProtocol[],
+): Map<string, { rankLo: number; rankHi: number; valueLo: number; valueHi: number }> {
+  const live = snapshot.protocols.filter((p) => !isPreToken(p) && p.tvl_usd > 0 && (p.mcap_usd ?? 0) > 0);
+  const rand = rng(20261213);
+  const ranks = new Map<string, number[]>(boardProtocols.map((p) => [p.slug, []]));
+  const values = new Map<string, number[]>(boardProtocols.map((p) => [p.slug, []]));
+  for (let rep = 0; rep < BOOTSTRAP_REPS; rep++) {
+    const sample = live.map(() => live[Math.floor(rand() * live.length)]!);
+    const peers = peerMultiples({ ...snapshot, protocols: sample }, model);
+    const scored = boardProtocols
+      .map((p) => scoreProtocol(p, snapshot.as_of, model, peers))
+      .sort((a, b) => b.implied - a.implied || (a.p.slug < b.p.slug ? -1 : 1));
+    scored.forEach((s, i) => {
+      ranks.get(s.p.slug)!.push(i + 1);
+      values.get(s.p.slug)!.push(s.implied);
+    });
+  }
+  const pct = (xs: number[], q: number): number => {
+    const s = [...xs].sort((a, b) => a - b);
+    return s[Math.min(s.length - 1, Math.max(0, Math.floor(q * s.length)))]!;
+  };
+  return new Map(boardProtocols.map((p) => [p.slug, {
+    rankLo: pct(ranks.get(p.slug)!, 0.05),
+    rankHi: pct(ranks.get(p.slug)!, 0.95),
+    valueLo: pct(values.get(p.slug)!, 0.05),
+    valueHi: pct(values.get(p.slug)!, 0.95),
+  }]));
+}
+
+/** The full 758-protocol ledger: every protocol accounted for, none dropped silently. */
+export function ledgerOf(snapshot: Snapshot, rankedSlugs: Set<string>): Ledger {
+  const noToken = snapshot.protocols.filter(isPreToken);
+  const aside = noToken.filter((p) => !rankedSlugs.has(p.slug));
+  const groups: { label: string; test: (p: SnapshotProtocol) => boolean }[] = [
+    { label: 'Exchange (CEX) products', test: (p) => p.category === 'CEX' },
+    { label: 'Bridges of a token that trades', test: (p) => p.category === 'Bridge' || p.category === 'Canonical Bridge' },
+    { label: 'Liquid staking / restaking wrappers', test: (p) => p.category === 'Liquid Staking' || p.category === 'Liquid Restaking' || p.category === 'Restaked BTC' },
+    { label: 'Wrapped, staked or versioned names', test: (p) => WRAPPED_WORD.test(p.name) || VERSIONED.test(p.name) || EXCHANGE_START.test(p.name) },
+  ];
+  const reasons: LedgerReason[] = [];
+  const counted = new Set<string>();
+  for (const g of groups) {
+    const hits = aside.filter((p) => !counted.has(p.slug) && g.test(p));
+    hits.forEach((p) => counted.add(p.slug));
+    if (hits.length > 0) reasons.push({ label: g.label, count: hits.length });
+  }
+  const rest = aside.length - counted.size;
+  if (rest > 0) reasons.push({ label: 'Other wrapper-like records', count: rest });
+  return {
+    total: snapshot.protocols.length,
+    token_recorded: snapshot.protocols.length - noToken.length,
+    no_token: noToken.length,
+    ranked: rankedSlugs.size,
+    set_aside: aside.length,
+    watchlist: snapshot.watchlist.length,
+    reasons,
+  };
+}
+
+/** The board: every clean pre-token protocol in the snapshot, watchlist included. */
 export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): BoardRow[] {
   const index = bySlug(snapshot.protocols);
   const peers = peerMultiples(snapshot, model);
@@ -300,24 +540,12 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): B
     const p = index.get(slug);
     if (p !== undefined) chosen.set(slug, p);
   }
-  // Early radar, first pass: clean pre-token protocols below the floor, by TVL.
-  const early = snapshot.protocols
-    .filter((p) => !chosen.has(p.slug) && p.tvl_usd < snapshot.floor_usd && isRankableEarly(p))
-    .sort((a, b) => b.tvl_usd - a.tvl_usd || (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0))
-    .slice(0, EARLY_ROWS);
-  for (const p of early) chosen.set(p.slug, p);
-  // Second pass, only if the clean pool ran short: the remaining pre-token
-  // protocols below the floor, still never an exchange or a versioned pool.
-  if (chosen.size < snapshot.watchlist.length + EARLY_ROWS) {
-    const rest = snapshot.protocols
-      .filter((p) => !chosen.has(p.slug) && p.tvl_usd < snapshot.floor_usd && isPreToken(p) && p.category !== 'CEX' && !VERSIONED.test(p.name))
-      .sort((a, b) => b.tvl_usd - a.tvl_usd || (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0));
-    for (const p of rest) {
-      if (chosen.size >= snapshot.watchlist.length + EARLY_ROWS) break;
-      chosen.set(p.slug, p);
-    }
-  }
-
+  // Full clean ledger: every pre-token protocol that is not a wrapped,
+  // staked, bridged, versioned or exchange product is ranked, above or
+  // below the watchlist floor alike. Nothing clean is left unranked.
+  for (const p of snapshot.protocols) if (isRankableEarly(p)) chosen.set(p.slug, p);
+  const readiness = trainReadiness(snapshot.protocols, snapshot.as_of);
+  const intervals = bootstrapIntervals(snapshot, model, [...chosen.values()]);
   const scored = [...chosen.values()].map((p) => scoreProtocol(p, snapshot.as_of, model, peers));
   scored.sort((a, b) => b.implied - a.implied || (a.p.slug < b.p.slug ? -1 : a.p.slug > b.p.slug ? 1 : 0));
   // Strict walk-down: no two rows may share a value, and value never rises with rank.
@@ -345,11 +573,21 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): B
       // number, so rounding here would break that check.
       peer_multiple: s.peerMultiple,
       peer_count: s.peerCount,
+      peer_scope: s.peerScope,
       growth_pct: round4(s.growthPct),
       growth_multiplier: s.growthMult,
       maturity_multiplier: s.maturityMult,
       age_days: s.age,
     },
+    launch_readiness: round4(readinessOf(readiness, s.p, snapshot.as_of)),
+    rank_lo: intervals.get(s.p.slug)!.rankLo,
+    rank_hi: intervals.get(s.p.slug)!.rankHi,
+    value_lo_usd: intervals.get(s.p.slug)!.valueLo,
+    value_hi_usd: intervals.get(s.p.slug)!.valueHi,
+    farm_capital_usd: capitalFor(s.p),
+    farm_gas_usd: gasUsd(chainOf(s.p)),
+    farm_first_month_usd: capitalFor(s.p) + 25 + gasUsd(chainOf(s.p)) + 2 + 8,
+    farm_hold_days: holdDaysFor(s.age),
     farm_steps: farmSteps(s.p, s.age).map(stepText),
   }));
 }
@@ -385,6 +623,14 @@ function gasFor(chain: string): string {
   if (cheap.includes(chain)) return 'about $1 of gas';
   if (chain === 'Ethereum') return 'about $8 of gas';
   return 'about $3 of gas';
+}
+
+/** The same gas estimate as a number, for the costed plan totals. */
+function gasUsd(chain: string): number {
+  const cheap = ['Base', 'Arbitrum', 'Optimism', 'Polygon', 'Solana', 'Unichain', 'Katana', 'Ink', 'Morph', 'Berachain'];
+  if (cheap.includes(chain)) return 1;
+  if (chain === 'Ethereum') return 8;
+  return 3;
 }
 
 /** The category's main farming action, in words a reader can follow. */
@@ -527,8 +773,19 @@ export function radarRow(row: BoardRow): RadarRow {
     // recomputes the row from these and must land on the board's number.
     peer_multiple: row.model.peer_multiple,
     peer_count: row.model.peer_count,
+    peer_scope: row.model.peer_scope,
     growth_multiplier: row.model.growth_multiplier,
     maturity_multiplier: row.model.maturity_multiplier,
+    launch_readiness: row.launch_readiness,
+    rank_lo: row.rank_lo,
+    rank_hi: row.rank_hi,
+    value_lo_usd: row.value_lo_usd,
+    value_hi_usd: row.value_hi_usd,
+    farm_capital_usd: row.farm_capital_usd,
+    farm_gas_usd: row.farm_gas_usd,
+    farm_first_month_usd: row.farm_first_month_usd,
+    farm_hold_days: row.farm_hold_days,
+    watchlist: false,
   };
 }
 
@@ -558,7 +815,9 @@ export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): {
     total_implied_usd: board.reduce((n, r) => n + r.implied_value_usd, 0),
     median_growth_pct: growths.length > 0 ? round4(median(growths)) : null,
     peer_multiples: peerList,
-    rows: board.map(radarRow),
+    rows: board.map((r) => ({ ...radarRow(r), watchlist: snapshot.watchlist.includes(r.slug) })),
+    ledger: ledgerOf(snapshot, new Set(board.map((r) => r.slug))),
+    evidence: evidenceOf(snapshot, model),
     live,
   };
   return { board, radar };

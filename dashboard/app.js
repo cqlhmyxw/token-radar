@@ -211,6 +211,7 @@
       else if (key === 'growth') { av = a.change_7d === null ? -Infinity : a.change_7d; bv = b.change_7d === null ? -Infinity : b.change_7d; }
       else if (key === 'age') { av = a.age_days === null ? Infinity : a.age_days; bv = b.age_days === null ? Infinity : b.age_days; }
       else if (key === 'peer') { av = a.peer_multiple; bv = b.peer_multiple; }
+      else if (key === 'ready') { av = a.launch_readiness; bv = b.launch_readiness; }
       else { av = a.implied_value_usd; bv = b.implied_value_usd; }
       if (av < bv) return -state.dir;
       if (av > bv) return state.dir;
@@ -232,7 +233,7 @@
   function foot() {
     return el('footer', { class: 'foot' },
       el('p', { text: 'Implied value is a model built from the snapshot figures, not a price and not a prediction that a token will launch. A protocol on this board records no token in the snapshot; that is not proof it has none.' }),
-      el('p', { text: 'Peer multiple: the median market-cap / TVL of live-token protocols in the same category (at least four live peers, else the global median). Growth is the 7-day TVL change, clamped. Age is the time since first listing with no token on record.' })
+      el('p', { text: 'Readiness and bootstrap bands are computed from the snapshot in lib/model.ts (evidenceOf, bootstrapIntervals); farm totals are estimates, not quotes. Peer multiple: the median market-cap / TVL of live-token protocols in the same category (at least four live peers, else the global median). Growth is the 7-day TVL change, clamped. Age is the time since first listing with no token on record.' })
     );
   }
 
@@ -243,16 +244,18 @@
         el('h1', { text: 'Which pre-token protocol is worth farming next?' }),
         el('p', null,
           'The watchlist is the floor: ', el('b', { text: String(DATA.watchlist_size) }),
-          ' protocols with at least $50M of TVL and no token on record. The early radar adds ',
-          el('b', { text: String(DATA.early_size) }),
-          ' pre-token protocols below that floor, ranked by the same model. Live-token protocols are set aside with their market caps, never mixed into the ranking.'
+          ' protocols with at least $50M of TVL and no token on record. This board ranks ',
+          el('b', { text: String(DATA.board_size) }),
+          ' clean pre-token protocols, every one in the snapshot, above and below that floor. All ',
+          el('b', { text: String(DATA.ledger.total) }),
+          ' protocols are accounted for in the ledger below; live-token protocols are set aside with their market caps, never mixed into the ranking.'
         )
       ),
       el('div', { class: 'kpis' },
         el('div', { class: 'kpi' }, el('b', { text: DATA.watchlist_size + ' / ' + DATA.watchlist_size }), el('span', { text: 'Watchlist covered' })),
-        el('div', { class: 'kpi' }, el('b', { text: String(DATA.board_size) }), el('span', { text: 'Pre-token rows ranked' })),
+        el('div', { class: 'kpi' }, el('b', { text: String(DATA.board_size) + ' of ' + DATA.ledger.no_token }), el('span', { text: 'Clean pre-token ranked' })),
         el('div', { class: 'kpi' }, el('b', { text: fmtUsd(DATA.total_implied_usd) }), el('span', { text: 'Total implied value' })),
-        el('div', { class: 'kpi' }, el('b', { text: fmtPct(DATA.median_growth_pct) }), el('span', { text: 'Median 7-day growth' }))
+        el('div', { class: 'kpi' }, el('b', { text: DATA.ledger.total + ' accounted' }), el('span', { text: 'Full snapshot ledger' }))
       )
     );
   }
@@ -320,12 +323,13 @@
         el('td', { class: 'num', text: fmtUsd(r.tvl_usd) }),
         el('td', { class: 'num ' + growthClass, text: growth }),
         el('td', { class: 'num', text: fmtAge(r.age_days) }),
-        el('td', { class: 'num', text: fmtMult(r.peer_multiple) }),
+        el('td', { class: 'num', text: Math.round(r.launch_readiness * 100) + '%' }),
+        el('td', { class: 'num', text: '#' + r.rank_lo + '–' + r.rank_hi }),
         el('td', null, el('div', { class: 'implied' },
           el('div', { class: 'bar', 'aria-hidden': 'true' }, el('i', { style: 'width:' + Math.max(3, Math.round((r.implied_value_usd / max) * 100)) + '%' })),
           el('span', { class: 'num', text: fmtUsd(r.implied_value_usd) })
         )),
-        el('td', null, el('span', { class: 'badge', text: 'no token' }))
+        el('td', null, el('span', { class: 'badge', text: r.watchlist ? 'watchlist' : 'no token' }))
       );
       tbody.appendChild(tr);
     });
@@ -339,7 +343,8 @@
             sortHeader('tvl', 'TVL'),
             sortHeader('growth', '7d'),
             sortHeader('age', 'Age'),
-            sortHeader('peer', 'Peer mult.'),
+            sortHeader('ready', 'Readiness'),
+            el('th', { scope: 'col', text: 'Rank 90% band' }),
             sortHeader('implied', 'Implied value'),
             el('th', { scope: 'col', text: 'Token' })
           )),
@@ -400,6 +405,37 @@
     );
   }
 
+
+  function ledgerPanel() {
+    var L = DATA.ledger;
+    var E = DATA.evidence;
+    var rows = [
+      ['Snapshot protocols', L.total],
+      ['Token already recorded (set aside, live view)', L.token_recorded],
+      ['No token on record', L.no_token],
+      ['Ranked on this board (clean pre-token)', L.ranked],
+      ['Set aside as wrapper-like', L.set_aside]
+    ];
+    L.reasons.forEach(function (r) { rows.push(['  of which: ' + r.label, r.count]); });
+    var tbody = el('tbody');
+    rows.forEach(function (r) {
+      tbody.appendChild(el('tr', null, el('td', { text: r[0] }), el('td', { class: 'num', text: String(r[1]) })));
+    });
+    var wf = E.walk_forward.map(function (w) {
+      return 'train to ' + w.train_to + ' -> ' + w.test_year + ': AUC ' + w.auc.toFixed(3) + ', Brier ' + w.brier.toFixed(3) + ' (n=' + w.n + ')';
+    }).join('; ');
+    return el('section', { class: 'panel model' },
+      el('h2', { text: 'The full ledger, and what the evidence actually supports' }),
+      el('p', { text: 'Every protocol in the snapshot is accounted for. The board ranks all ' + L.ranked + ' clean pre-token protocols; the ' + L.set_aside + ' set aside are wrappers, bridges, exchange products or versioned pools of tokens that already trade, so farming them is farming someone else\u2019s token. The watchlist (' + L.watchlist + ') is covered in full and badged in the table.' }),
+      el('div', { class: 'table-wrap' }, el('table', { class: 'peers' },
+        el('thead', null, el('tr', null, el('th', { scope: 'col', text: 'Ledger line' }), el('th', { scope: 'col', text: 'Protocols' }))),
+        tbody)),
+      el('h2', { text: 'Launch readiness, validated out of sample' }),
+      el('p', { text: 'Readiness is a logistic model of the only launch label the snapshot carries, "a token is already recorded", fit on log TVL, log age, clamped 7-day growth, chain count and the category\u2019s recorded-token rate. It ranks where farm effort is likeliest to meet a launch; it does not predict that any token will launch. Held out on a deterministic half of the snapshot (n=' + E.heldout_n + ', ' + E.heldout_positives + ' with a token recorded) it scores AUC ' + E.heldout_auc.toFixed(3) + ' and Brier ' + E.heldout_brier.toFixed(3) + ' against a base-rate Brier of ' + E.heldout_base_brier.toFixed(3) + '. Walk-forward by listing cohort: ' + wf + '. Cohort scores are weaker, as they should be: younger cohorts have had less time to launch, and the board shows the honest number rather than hiding it.' }),
+      el('p', { text: 'Value model, held out the same way: peer multiples fit on half the priced live-token protocols predict the other half\u2019s recorded market caps (n=' + E.value_n + ') with median absolute log10 error ' + E.value_median_abs_log10.toFixed(2) + ', ' + Math.round(E.value_within_2x * 100) + '% within 2x and ' + Math.round(E.value_within_3x * 100) + '% within 3x. Implied values are therefore order-of-magnitude claims, and each row carries a bootstrap rank band: ' + E.bootstrap_reps + ' resamples of the live peers, refit and re-ranked, 5th\u201395th percentile. A wide band means peer noise, not precision.' })
+    );
+  }
+
   // --- detail view ---
   function openDetail(slug) {
     state.selected = slug;
@@ -428,12 +464,15 @@
     var next = idx < DATA.rows.length - 1 ? DATA.rows[idx + 1] : null;
     var equation = el('div', { class: 'equation' },
       el('div', null, el('span', { text: 'TVL' }), el('b', { text: fmtUsd(row.tvl_usd) })),
-      el('div', null, el('span', { text: 'Peer multiple (' + (row.category || 'Other') + ', ' + row.peer_count + ' live peers)' }), el('b', { text: fmtMult(row.peer_multiple) })),
+      el('div', null, el('span', { text: 'Peer multiple (' + row.peer_scope + ', ' + row.peer_count + ' live peers)' }), el('b', { text: fmtMult(row.peer_multiple) })),
       el('div', null, el('span', { text: 'Seven-day growth' }), el('b', { text: fmtPct(row.change_7d) })),
       el('div', null, el('span', { text: 'Growth multiplier' }), el('b', { text: fmtMult(row.growth_multiplier) })),
       el('div', null, el('span', { text: 'Age with no token' }), el('b', { text: fmtAge(row.age_days) })),
       el('div', null, el('span', { text: 'Maturity multiplier' }), el('b', { text: fmtMult(row.maturity_multiplier) })),
       el('div', null, el('span', { text: 'Model output (recomputed in this page)' }), el('b', { text: fmtFull(recomputed) })),
+      el('div', null, el('span', { text: 'Bootstrap value band (5th-95th)' }), el('b', { text: fmtUsd(row.value_lo_usd) + ' - ' + fmtUsd(row.value_hi_usd) })),
+      el('div', null, el('span', { text: 'Bootstrap rank band' }), el('b', { text: '#' + row.rank_lo + ' - #' + row.rank_hi + ' of ' + DATA.board_size })),
+      el('div', null, el('span', { text: 'Launch readiness (validated proxy)' }), el('b', { text: Math.round(row.launch_readiness * 100) + '%' })),
       el('div', { class: 'total' }, el('span', { text: 'Implied value on the board' }), el('b', { text: fmtFull(row.implied_value_usd) }))
     );
     var note = recomputed === row.implied_value_usd
@@ -459,7 +498,8 @@
           el('p', { class: 'sub', text: note + ' This is an estimate, not a price.' })
         ),
         el('section', { class: 'panel detail-card' },
-          el('h2', { text: 'Farm plan' }),
+          el('h2', { text: 'Farm plan, costed' }),
+          el('p', { class: 'sub', text: 'Budget: $' + row.farm_capital_usd + ' working capital + $25 second action + about $' + row.farm_gas_usd + ' setup gas + $2 a week. First month about $' + row.farm_first_month_usd + ' all-in, roughly 40 minutes of setup and weekly touches, hold at least ' + row.farm_hold_days + ' days. Lean tier: halve the capital and skip the second action (about $' + Math.round(row.farm_first_month_usd / 2) + '); the activity still counts, the snapshot weight halves.' }),
           el('ol', { class: 'steps' }, steps.map(function (s) {
             var at = s.indexOf(' Cost: ');
             var action = at >= 0 ? s.slice(0, at) : s;
@@ -480,7 +520,7 @@
       shell.appendChild(lede());
       shell.appendChild(controls());
       shell.appendChild(state.tab === 'pre-token' ? boardTable() : liveTable());
-      if (state.tab === 'pre-token') shell.appendChild(modelPanel());
+      if (state.tab === 'pre-token') { shell.appendChild(ledgerPanel()); shell.appendChild(modelPanel()); }
     }
     shell.appendChild(foot());
     app.appendChild(shell);
